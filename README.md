@@ -2,6 +2,10 @@
 
 Browse HTTP and HTTPS websites inside NetworkRelay on Android A using Android B's connection. The setup is Android A → VPS relay → Android B → website. Websites see B's outgoing public IP. No Ubuntu agent is required. There is no domain allowlist and no page-size or total byte quota. Pages render in Android System WebView with JavaScript, images, cookies and local storage. A maximum of 48 simultaneous proxy connections on A and 64 streams per B bounds resource use; these are concurrency limits, not browsing quotas.
 
+## Windows B app
+
+To use a Windows PC as B while keeping Android A and the existing VPS relay, see [Windows B setup](windows-b/README.md). The desktop app provides Start/Stop controls, saved pairing credentials, automatic reconnection, and an EXE build script.
+
 ## Upgrade and run
 
 **Update the Python relay and BOTH Android installations together.** The new protocol is incompatible with the earlier approved-page demo. Stop the old Python process before starting this one. Device IDs and pairing keys are preserved when installing with the same signing key and application ID (`com.networkrelay.app.v4`).
