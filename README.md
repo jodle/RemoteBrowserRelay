@@ -1,6 +1,6 @@
 # NetworkRelay 4.3 — in-app browser
 
-Browse HTTP and HTTPS websites inside NetworkRelay on Android A using Android B's connection. There is no domain allowlist and no page-size or total byte quota. Pages render in Android System WebView with JavaScript, images, cookies and local storage. A maximum of 48 simultaneous proxy connections on A and 64 streams per B bounds resource use; these are concurrency limits, not browsing quotas.
+Browse HTTP and HTTPS websites inside NetworkRelay on Android A using Android B's connection. The setup is Android A → VPS relay → Android B → website. Websites see B's outgoing public IP. No Ubuntu agent is required. There is no domain allowlist and no page-size or total byte quota. Pages render in Android System WebView with JavaScript, images, cookies and local storage. A maximum of 48 simultaneous proxy connections on A and 64 streams per B bounds resource use; these are concurrency limits, not browsing quotas.
 
 ## Upgrade and run
 
@@ -41,7 +41,7 @@ Protocol commands (ASCII newline-terminated, followed by raw bytes after READY):
 - B retains the five-hour foreground-service session limit. Android may stop it earlier. It is not a 24/7 service and does not start at boot.
 - Only this app's browser uses B. Chrome and other apps are unaffected.
 - UDP/QUIC, WebRTC calls, native app links, file-picker uploads, download management, client certificates and browser popup windows are not implemented or validated. Ordinary HTTPS streaming and WebSockets use TCP, but have not been tested on devices.
-- The earlier message UI and approved-page protocol have been replaced. The Ubuntu agent is legacy and incompatible with this browser relay.
+- The earlier message UI and approved-page protocol have been replaced.
 
 ## Validation
 
