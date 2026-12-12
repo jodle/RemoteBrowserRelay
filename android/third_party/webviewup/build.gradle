@@ -1,0 +1,24 @@
+// Vendored from https://github.com/JonaNorman/WebViewUpgrade (core module, Apache-2.0)
+// at commit 5a5a7d11b5e67bba37787a697f45c9f5d45e6dda (2026-09-07). The Maven release
+// (0.1.0, April 2024) predates the Android 15/16 fixes, so the source is built here.
+// Local patch: util/ApksUtils.java extracts only the running process's ABIs (marked "NetworkRelay patch").
+plugins {
+    id 'com.android.library'
+}
+
+android {
+    namespace 'com.norman.webviewup.lib'
+    compileSdk 37
+    defaultConfig {
+        minSdkVersion 21
+        consumerProguardFiles "consumer-rules.pro"
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.6.1'
+}

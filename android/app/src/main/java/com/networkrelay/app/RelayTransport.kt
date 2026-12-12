@@ -14,6 +14,9 @@ internal object RelayTransport {
     const val PORT = 8446
     fun connect(host: String, group: SocketGroup): SSLSocket {
         val raw = Socket()
+        // Send small writes (commands, TLS handshakes, HTTP requests) at once instead of waiting
+        // up to ~200 ms for Nagle's algorithm to batch them.
+        raw.tcpNoDelay = true
         group.add(raw)
         var established: SSLSocket? = null
         try {
@@ -43,14 +46,90 @@ internal object RelayTransport {
     fun send(socket: Socket, line: String) {
         socket.getOutputStream().apply { write((line + "\n").toByteArray(Charsets.US_ASCII)); flush() }
     }
-    fun bridge(a: Socket, b: Socket) {
-        a.soTimeout = 0; b.soTimeout = 0
-        val upstream = thread(name = "relay-upload") {
-            try { a.getInputStream().copyTo(b.getOutputStream(), 32768) }
-            catch (_: Exception) {} finally { runCatching { a.close() }; runCatching { b.close() } }
+    /**
+     * Copies both directions until either side ends, then closes both. When one direction ends
+     * it closes the sockets, so the other direction's read fails with "Socket closed": that is the
+     * normal end of a tunnel, not an error, and is not reported.
+     */
+    fun bridge(a: Socket, b: Socket, beforeDownload: (() -> Unit)? = null, onError: (Exception) -> Unit = {}) {
+        a.soTimeout = 0
+        runCatching { a.tcpNoDelay = true }; runCatching { b.tcpNoDelay = true }
+        fun pump(from: Socket, to: Socket) {
+            try { from.getInputStream().copyTo(to.getOutputStream(), 65536) }
+            catch (_: java.io.IOException) {}
+            finally { runCatching { a.close() }; runCatching { b.close() } }
         }
-        try { b.getInputStream().copyTo(a.getOutputStream(), 32768) }
-        finally { runCatching { a.close() }; runCatching { b.close() }; upstream.join(1000) }
+        val upstream = thread(name = "relay-upload") { pump(a, b) }
+        try {
+            // e.g. read the relay's READY line before anything is passed back to a.
+            beforeDownload?.invoke()
+            b.soTimeout = 0
+            pump(b, a)
+        } catch (e: Exception) {
+            runCatching { a.close() }; runCatching { b.close() }
+            onError(e)
+        }
+        upstream.join(1000)
+    }
+}
+
+/**
+ * Keeps a few TLS connections to the relay open and ready, so a new tunnel does not wait for a
+ * TCP + TLS handshake (2+ round trips). Spares are kept only while tunnels are being opened
+ * (the warm period) and are replaced before the relay's 30-second limit for the first command.
+ */
+internal class RelayPool(private val host: String, private val group: SocketGroup, private val spares: Int) : Closeable {
+    private class Spare(val socket: SSLSocket, val created: Long)
+    private val idle = java.util.concurrent.LinkedBlockingDeque<Spare>()
+    private val lock = Object()
+    @Volatile private var lastUse = 0L
+    @Volatile private var open = true
+    private fun now() = android.os.SystemClock.elapsedRealtime()
+
+    init { thread(name = "relay-pool", isDaemon = true) { fill() } }
+
+    /** A connected TLS socket, and whether it came from the pool (it may then be stale). */
+    fun take(): Pair<SSLSocket, Boolean> {
+        lastUse = now()
+        synchronized(lock) { lock.notifyAll() }
+        while (true) {
+            val spare = idle.pollFirst() ?: break
+            if (now() - spare.created < MAX_AGE_MS && !spare.socket.isClosed) return spare.socket to true
+            group.remove(spare.socket)
+        }
+        return RelayTransport.connect(host, group) to false
+    }
+
+    private fun fill() {
+        while (open) {
+            idle.removeIf { spare -> (now() - spare.created >= MAX_AGE_MS).also { if (it) group.remove(spare.socket) } }
+            val warm = now() - lastUse < WARM_MS
+            if (warm && idle.size < spares) {
+                // Open the missing spares in parallel.
+                val missing = spares - idle.size
+                val workers = (1..missing).map {
+                    thread(name = "relay-pool-connect") {
+                        try { idle.addLast(Spare(RelayTransport.connect(host, group), now())) } catch (_: Exception) {}
+                    }
+                }
+                workers.forEach { it.join() }
+                if (idle.size < spares) runCatching { Thread.sleep(2000) }
+                continue
+            }
+            if (!warm) while (true) { group.remove((idle.pollFirst() ?: break).socket) }
+            synchronized(lock) { if (open) lock.wait(1000) }
+        }
+    }
+
+    override fun close() {
+        open = false
+        synchronized(lock) { lock.notifyAll() }
+        while (true) { group.remove((idle.pollFirst() ?: break).socket) }
+    }
+
+    companion object {
+        const val MAX_AGE_MS = 20_000L
+        const val WARM_MS = 90_000L
     }
 }
 

@@ -10,12 +10,26 @@ import java.util.concurrent.Semaphore
 import kotlin.concurrent.thread
 
 class ServerService : Service() {
+    companion object {
+        /** Latest server status, shown live in the app's B screen as well as in the notification. */
+        @Volatile var status = "Stopped"; private set
+        @Volatile var running = false; private set
+        /** Called on the main thread whenever [status] changes. */
+        var onStatus: (() -> Unit)? = null
+        private val main = android.os.Handler(android.os.Looper.getMainLooper())
+        private fun publish(value: String, isRunning: Boolean) {
+            status = value; running = isRunning
+            main.post { onStatus?.invoke() }
+        }
+    }
     private val sockets = SocketGroup()
     private val slots = Semaphore(64)
+    private val connector = java.util.concurrent.Executors.newCachedThreadPool()
     @Volatile private var active = false
     private var worker: Thread? = null
     private val channel = "relay_server"
     private fun notification(status: String): Notification {
+        publish(status, true)
         val stop = PendingIntent.getService(this, 1, Intent(this, ServerService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return Notification.Builder(this, channel).setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("NetworkRelay browsing server").setContentText(status).setOngoing(true)
@@ -32,8 +46,9 @@ class ServerService : Service() {
         val id = prefs.getString("id", "") ?: ""
         val key = prefs.getString("key", "") ?: ""
         val host = intent?.getStringExtra("relay") ?: RelayTransport.DEFAULT_HOST
-        if (!id.matches(Regex("[a-f0-9]{32}")) || !key.matches(Regex("[a-f0-9]{64}"))) { stopSelf(); return START_NOT_STICKY }
+        if (!id.matches(Regex("[a-f0-9]{32}")) || !key.matches(Regex("[a-f0-9]{64}"))) { publish("Stopped — invalid identity", false); stopSelf(); return START_NOT_STICKY }
         active = true
+        val pool = RelayPool(host, sockets, spares = 4)
         worker = thread(name = "relay-server") {
             val deadline = SystemClock.elapsedRealtime() + 5 * 60 * 60 * 1000L
             while (active && SystemClock.elapsedRealtime() < deadline) {
@@ -55,15 +70,38 @@ class ServerService : Service() {
                                 if (slots.tryAcquire()) thread(name = "relay-exit") {
                                     var destination: Socket? = null
                                     var pipe: Socket? = null
+                                    // Get the relay connection (usually a ready spare) while connecting to the website.
+                                    val relayConnection = java.util.concurrent.CompletableFuture.supplyAsync({ pool.take() }, connector)
                                     try {
                                         val out = Socket(); destination = out; sockets.add(out)
+                                        out.tcpNoDelay = true
                                         out.connect(InetSocketAddress(parts[2], port), 10000)
-                                        val tunnel = RelayTransport.connect(host, sockets); pipe = tunnel
-                                        RelayTransport.send(tunnel, "PIPE ${parts[1]} $key")
-                                        check(RelayTransport.line(tunnel) == "READY")
-                                        RelayTransport.bridge(out, tunnel)
-                                    } catch (_: Exception) {} finally {
-                                        destination?.let { sockets.remove(it) }; pipe?.let { sockets.remove(it) }; slots.release()
+                                        val (first, pooled) = relayConnection.get(15, java.util.concurrent.TimeUnit.SECONDS)
+                                        pipe = first
+                                        val response = try {
+                                            RelayTransport.send(first, "PIPE ${parts[1]} $key"); RelayTransport.line(first)
+                                        } catch (e: java.io.IOException) {
+                                            // A pooled spare may have been closed: retry once on a new connection.
+                                            sockets.remove(first)
+                                            if (!pooled) throw e
+                                            val fresh = RelayTransport.connect(host, sockets); pipe = fresh
+                                            RelayTransport.send(fresh, "PIPE ${parts[1]} $key"); RelayTransport.line(fresh)
+                                        }
+                                        check(response == "READY")
+                                        RelayTransport.bridge(out, pipe!!)
+                                    } catch (_: Exception) {
+                                        if (pipe == null && active) runCatching {
+                                            // Website unreachable: attach and close at once so the relay ends A's
+                                            // tunnel now instead of after its 20-second timeout.
+                                            val (early, _) = relayConnection.get(10, java.util.concurrent.TimeUnit.SECONDS)
+                                            pipe = early
+                                            RelayTransport.send(early, "PIPE ${parts[1]} $key")
+                                        }
+                                    } finally {
+                                        destination?.let { sockets.remove(it) }; pipe?.let { sockets.remove(it) }
+                                        // If the website connection failed first, discard the prepared relay connection.
+                                        if (pipe == null) relayConnection.thenAccept { sockets.remove(it.first) }
+                                        slots.release()
                                     }
                                 }
                             }
@@ -77,13 +115,15 @@ class ServerService : Service() {
                     }
                 } finally { control?.let { sockets.remove(it) } }
             }
+            pool.close()
             if (active) stopSelf()
         }
         return START_NOT_STICKY
     }
     override fun onTimeout(startId: Int, fgsType: Int) { stopSelf() }
     override fun onDestroy() {
-        active = false; sockets.close(); worker?.interrupt()
+        active = false; sockets.close(); worker?.interrupt(); connector.shutdown()
+        publish("Stopped", false)
         stopForeground(STOP_FOREGROUND_REMOVE); super.onDestroy()
     }
 }

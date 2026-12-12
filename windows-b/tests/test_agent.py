@@ -32,7 +32,7 @@ class AgentTests(helpers.RelayTests):
             task.add_done_callback(self.tasks.discard)
             self.writers.append(writer)
             return reader, writer
-        async def destination(host, port):
+        async def destination(host, port, **options):
             reader = asyncio.StreamReader()
             # Loop written bytes back to the agent's destination reader.
             writer = helpers.MemoryWriter(reader)
@@ -65,3 +65,28 @@ class AgentTests(helpers.RelayTests):
         self.assertEqual(await helpers.relay.read(reader), 'READY')
         control.close()
         self.assertEqual(await asyncio.wait_for(reader.read(), 3), b'')
+
+
+class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_destination_dns_failure_names_host_without_key(self):
+        import socket
+        messages = []
+        agent = Agent('relay.example', helpers.DEVICE, helpers.KEY, messages.append)
+        with patch('agent.asyncio.open_connection', side_effect=socket.gaierror(-2, 'Name not known')):
+            await agent.pipe('c' * 64, 'missing.example', 443)
+        log = '\n'.join(messages)
+        self.assertIn('DNS failed for missing.example during destination connection', log)
+        self.assertNotIn(helpers.KEY, log)
+
+    async def test_relay_dns_failure_names_relay(self):
+        import socket
+        messages = []
+        agent = Agent('relay.example', helpers.DEVICE, helpers.KEY, messages.append)
+        writer = helpers.MemoryWriter(asyncio.StreamReader())
+        async def fail_relay():
+            raise socket.gaierror(-2, 'Name not known')
+        agent.relay = fail_relay
+        with patch('agent.asyncio.open_connection', return_value=(asyncio.StreamReader(), writer)):
+            await agent.pipe('c' * 64, 'destination.example', 443)
+        self.assertIn('DNS failed for relay.example during relay TLS connection', '\n'.join(messages))
+        self.assertTrue(writer.closed)
